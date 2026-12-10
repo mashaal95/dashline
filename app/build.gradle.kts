@@ -15,7 +15,7 @@ android {
         // Android Auto's head unit server and MediaCodec getOutputImage are reliable from Android 10.
         minSdk = libs.versions.android.minSdk.get().toInt()
         targetSdk = libs.versions.android.targetSdk.get().toInt()
-        versionCode = 1
+        versionCode = 2
         versionName = libs.versions.app.versionName.get()
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
