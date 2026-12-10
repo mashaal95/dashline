@@ -63,8 +63,8 @@ class DashEngineTest {
         NavigationState.clear()
     }
 
-    private fun start(dash: FakeDash, source: FrameSource, fps: Int = 30): DashEngine =
-        DashEngine(dash, source, maxFps = { fps }).also { engine = it; it.start(scope) }
+    private fun start(dash: FakeDash, source: FrameSource, fps: Int = 30, pipelining: () -> Boolean = { false }): DashEngine =
+        DashEngine(dash, source, maxFps = { fps }, pipelining = pipelining).also { engine = it; it.start(scope) }
 
     private fun transcriptUntilImage(dash: FakeDash, n: Int): String {
         val out = StringBuilder()
@@ -275,6 +275,7 @@ class DashEngineTest {
         awaitTrue(message = "3 images") { dash.images.size >= 3 }
         val gaps = dash.images.take(3).zipWithNext { a, b -> b.atMs - a.atMs }
         assertTrue("one frame in flight at a time: $gaps", gaps.all { it >= 240 })
+        assertEquals(1, dash.peakInFlight)
     }
 
     @Test
@@ -313,5 +314,129 @@ class DashEngineTest {
         val live = e.state.value as BikeState.Live
         assertTrue("fps ${live.fps}", live.fps in 6f..12f)
         assertTrue("ack ${live.ackMs}", live.ackMs in 15..200)
+    }
+
+    // --- Experimental pipelining (off by default; every test above runs with it off) ---
+
+    @Test
+    fun pipelining_keepsTwoFramesOnTheLink_andRoughlyDoublesTheRateOnASlowDash() {
+        val dash = FakeDash()
+        dash.ackDelayMs = 150 // stop-and-wait would manage ~6.7 fps
+        val e = start(dash, MovingSource(jpegA), fps = 30, pipelining = { true })
+        awaitTrue(message = "first image") { dash.images.isNotEmpty() }
+        Thread.sleep(1_500)
+        assertTrue(e.isPipelining)
+        assertEquals("never more than two frames on the link", 2, dash.peakInFlight)
+        val first = dash.images.first().atMs
+        val inWindow = dash.images.count { it.atMs - first in 300 until 1_300 }
+        assertTrue("expected ~13 fps pipelined, got $inWindow", inWindow in 11..15)
+        assertEquals((1..dash.images.size).toList(), dash.images.map { it.imageSeq })
+    }
+
+    @Test
+    fun pipelining_respectsMaxFps() {
+        val dash = FakeDash()
+        start(dash, MovingSource(jpegA), fps = 10, pipelining = { true })
+        awaitTrue(message = "first image") { dash.images.isNotEmpty() }
+        Thread.sleep(1_100)
+        val first = dash.images.first().atMs
+        val inWindow = dash.images.count { it.atMs - first < 1_000 }
+        assertTrue("expected ~10 frames in 1 s, got $inWindow", inWindow in 9..11)
+    }
+
+    @Test
+    fun pipelining_outOfOrderAck_fallsBackToStopAndWait() {
+        val dash = FakeDash()
+        dash.ackDelayMs = 60
+        dash.swapAckPairs = true
+        val e = start(dash, MovingSource(jpegA), fps = 30, pipelining = { true })
+        awaitTrue(message = "fallback") { !e.isPipelining }
+        dash.swapAckPairs = false
+        Thread.sleep(300) // late acks drain
+        dash.resetPeak()
+        val n = dash.images.size
+        awaitTrue(message = "more images") { dash.images.size >= n + 4 }
+        assertEquals("stop-and-wait after the fallback", 1, dash.peakInFlight)
+        val gaps = dash.images.drop(n).zipWithNext { a, b -> b.atMs - a.atMs }
+        assertTrue("one frame at a time: $gaps", gaps.all { it >= 55 })
+    }
+
+    @Test
+    fun pipelining_droppedAck_fallsBackAsSoonAsTheNextAckOvertakesIt() {
+        val dash = FakeDash()
+        dash.ackDelayMs = 40
+        dash.dropAcksFor = setOf(3)
+        val e = start(dash, MovingSource(jpegA), fps = 30, pipelining = { true })
+        awaitTrue(message = "fallback") { !e.isPipelining }
+        val sent3 = dash.images[2].atMs
+        assertTrue("no 2 s stall", System.currentTimeMillis() - sent3 < 500)
+        val n = dash.images.size
+        awaitTrue(message = "streaming resumes") { dash.images.size >= n + 3 }
+    }
+
+    @Test
+    fun pipelining_silentDash_fallsBackAfterTheAckTimeout() {
+        val dash = FakeDash()
+        dash.ackDelayMs = 40
+        val e = start(dash, MovingSource(jpegA), fps = 30, pipelining = { true })
+        awaitTrue(message = "two on the link") { dash.peakInFlight == 2 }
+        dash.autoAck = false
+        val silentAt = System.currentTimeMillis()
+        Thread.sleep(1_500)
+        assertTrue("still waiting out the ack timeout", e.isPipelining)
+        awaitTrue(message = "fallback", timeoutMs = 2_000) { !e.isPipelining }
+        assertTrue("gave up after ~2 s", System.currentTimeMillis() - silentAt in 1_800..2_700)
+        dash.autoAck = true
+        val n = dash.images.size
+        awaitTrue(message = "streaming resumes", timeoutMs = 4_000) { dash.images.size >= n + 3 }
+    }
+
+    @Test
+    fun pipelining_linkDroppingSoonAfterItBegan_disablesItForTheRide() {
+        val dash = FakeDash()
+        dash.ackDelayMs = 40
+        val e = start(dash, MovingSource(jpegA), fps = 30, pipelining = { true })
+        awaitTrue(message = "two on the link") { dash.peakInFlight == 2 }
+        dash.close()
+        awaitTrue(message = "fallback") { !e.isPipelining }
+        val mark = dash.sent.size
+        awaitTrue(message = "reconnect", timeoutMs = 6_000) { dash.opens >= 2 && dash.sent.drop(mark).count { it.service == ServiceType.IMAGE } >= 4 }
+        dash.resetPeak()
+        val n = dash.images.size
+        awaitTrue(message = "more images") { dash.images.size >= n + 4 }
+        assertEquals("stop-and-wait after reconnecting", 1, dash.peakInFlight)
+    }
+
+    @Test
+    fun pipelining_switchedOffMidRide_goesBackToStopAndWait() {
+        val dash = FakeDash()
+        dash.ackDelayMs = 60
+        var on = true
+        val e = start(dash, MovingSource(jpegA), fps = 30, pipelining = { on })
+        awaitTrue(message = "two on the link") { dash.peakInFlight == 2 }
+        on = false
+        assertTrue(!e.isPipelining)
+        Thread.sleep(300)
+        dash.resetPeak()
+        val n = dash.images.size
+        awaitTrue(message = "more images") { dash.images.size >= n + 4 }
+        assertEquals(1, dash.peakInFlight)
+    }
+
+    @Test
+    fun pipelining_pausesAndResumesWithTheDash() {
+        val dash = FakeDash()
+        dash.ackDelayMs = 40
+        val e = start(dash, MovingSource(jpegA), fps = 30, pipelining = { true })
+        awaitTrue(message = "two on the link") { dash.peakInFlight == 2 }
+        dash.push(ServiceType.STOP_CONTENT_REQUEST, byteArrayOf(1))
+        awaitTrue(message = "paused") { e.state.value is BikeState.Paused }
+        Thread.sleep(300)
+        val pausedAt = dash.images.size
+        Thread.sleep(200)
+        assertEquals(pausedAt, dash.images.size)
+        dash.push(ServiceType.START_CONTENT_REQUEST, byteArrayOf(1))
+        awaitTrue(message = "resumed") { dash.images.size >= pausedAt + 4 }
+        assertTrue("late acks across the pause aren't held against the dash", e.isPipelining)
     }
 }

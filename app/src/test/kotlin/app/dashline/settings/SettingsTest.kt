@@ -18,6 +18,8 @@ class SettingsTest {
         assertEquals(0, Settings.CROP_DEFAULT)
         assertEquals(15, Settings.FPS_DEFAULT)
         assertEquals(70, Settings.QUALITY_DEFAULT)
+        assertEquals("thermal easing is on out of the box", true, Settings.thermalEase.value)
+        assertEquals("pipelining is an opt-in experiment", false, Settings.pipelining.value)
     }
 
     @Test

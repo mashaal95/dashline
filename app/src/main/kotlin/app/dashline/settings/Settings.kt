@@ -68,10 +68,12 @@ object Settings {
     val autoStop = bool("auto_stop", true)
     /** Ease the frame rate (never picture quality) as the phone heats up. */
     val thermalEase = bool("thermal_ease", true)
+    /** Experimental: two frames on the Bluetooth link at once. Falls back to one by itself. */
+    val pipelining = bool("experimental_pipelining", false)
 
     fun init(context: Context) {
         if (::prefs.isInitialized) return
         prefs = context.applicationContext.getSharedPreferences("dashline", Context.MODE_PRIVATE)
-        listOf(scale, cropRight, maxFps, quality, night, autoStart, autoStop, thermalEase).forEach { it.load() }
+        listOf(scale, cropRight, maxFps, quality, night, autoStart, autoStop, thermalEase, pipelining).forEach { it.load() }
     }
 }

@@ -69,6 +69,7 @@ fun SettingsScreen(frame: ByteArray?, running: Boolean, setup: SetupStatus, a: S
     val autoStart by Settings.autoStart.state.collectAsState()
     val autoStop by Settings.autoStop.state.collectAsState()
     val thermalEase by Settings.thermalEase.state.collectAsState()
+    val pipelining by Settings.pipelining.state.collectAsState()
 
     Column(
         Modifier
@@ -153,6 +154,12 @@ fun SettingsScreen(frame: ByteArray?, running: Boolean, setup: SetupStatus, a: S
                         "Ease off when the phone is hot",
                         "Lowers the frame rate as the phone heats up (to 80%, 60%, then 50%, never below 5 fps). Picture quality stays as set.",
                         thermalEase, Settings.thermalEase::set,
+                    )
+                    Spacer(Modifier.height(14.dp))
+                    ToggleRow(
+                        "Experimental: pipelined frames",
+                        "Sends the next frame while the dash is still showing the last, for a smoother map. Untested on most dashes: if yours objects, Dashline goes back to one frame at a time for the rest of the ride.",
+                        pipelining, Settings.pipelining::set,
                     )
                 }
             }

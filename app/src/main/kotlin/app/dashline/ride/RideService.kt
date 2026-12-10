@@ -99,7 +99,7 @@ class RideService : Service() {
         val card = TurnCardSource(idleMessage = { idleMessage(aa.state.value) })
         val source = DashFrameSource(aa, card)
         val channel = RfcommChannel { name -> engine?.dashName = name }
-        val e = DashEngine(channel, source, maxFps = heat::fps)
+        val e = DashEngine(channel, source, maxFps = heat::fps, pipelining = { Settings.pipelining.value })
         engine = e
         Ride._running.value = true
         s.launch { e.state.collect { Ride._bike.value = it } }

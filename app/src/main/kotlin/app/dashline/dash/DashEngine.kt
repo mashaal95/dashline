@@ -38,12 +38,18 @@ sealed interface BikeState {
 /**
  * Runs the NaviLite session with the bike: connect -> handshake -> stream frames and turn info,
  * reconnecting forever until [stop]. Stop-and-wait: one frame on the link at a time, the freshest.
+ *
+ * Experimental [pipelining]: up to [PIPELINE_DEPTH] frames on the link, so the next frame crosses
+ * Bluetooth while the dash decodes the last. No public source says the dash accepts this, so the
+ * engine watches for any sign it doesn't (an ack out of order, a missing ack, or the link dropping
+ * soon after pipelining began) and falls back to stop-and-wait for the rest of the ride.
  */
 class DashEngine(
     private val channel: ByteChannel,
     private val screen: FrameSource,
     private val maxFps: () -> Int,
     private val onFrameSent: (ByteArray) -> Unit = {},
+    private val pipelining: () -> Boolean = { false },
 ) {
     private val _state = MutableStateFlow<BikeState>(BikeState.Off)
     val state: StateFlow<BikeState> = _state.asStateFlow()
@@ -78,6 +84,11 @@ class DashEngine(
                         streamLoop(reader)
                     } catch (t: Throwable) {
                         if (!running) break
+                        val pipelinedFor = pipelineStartedAt.let { if (it == 0L) null else now() - it }
+                        if (pipelinedFor != null && pipelinedFor < PIPELINE_PROBATION_MS) {
+                            fallBack("the link dropped $pipelinedFor ms after pipelining began")
+                        }
+                        pipelineStartedAt = 0L
                         failures++
                         val reason = friendly(t)
                         if (connectedOnce && failures == 1) Logger.e("session dropped; reconnecting", t)
@@ -136,6 +147,23 @@ class DashEngine(
     /** The last picture put on the link (by identity), to tell a new picture from a repeat. */
     @Volatile private var lastSentFrame: ByteArray? = null
 
+    /** A frame on the link awaiting its IMAGE_ACK (pipelined mode). */
+    private class InFlight(val seq: Int, val sentAt: Long)
+    private val inFlight = ArrayDeque<InFlight>()
+    /** Cleared for the rest of the ride the first time the dash shows it can't take pipelining. */
+    @Volatile private var pipelineAllowed = true
+    /** When this session first had more than one frame on the link (0 = not yet). */
+    @Volatile private var pipelineStartedAt = 0L
+
+    /** Whether frames are pipelined right now: the setting is on and the dash hasn't objected. */
+    val isPipelining: Boolean get() = pipelineAllowed && pipelining()
+
+    private fun fallBack(reason: String) {
+        if (pipelineAllowed) Logger.e("pipelining: $reason; stop-and-wait for the rest of this ride")
+        pipelineAllowed = false
+        inFlight.clear()
+    }
+
     private suspend fun streamLoop(reader: FrameReader) = coroutineScope {
         val incoming = Channel<NaviFrameView>(Channel.BUFFERED)
         val receiver = launch(Dispatchers.IO) {
@@ -161,7 +189,34 @@ class DashEngine(
             dashRequestedContent = false
             mapPaused = false
             lastSentFrame = null
+            inFlight.clear()
+            pipelineStartedAt = 0L
             _state.value = BikeState.Live(dashName, 0f, 0, 0)
+
+            fun recordAck(ms: Long) {
+                timeouts = 0
+                ackMsTotal += ms
+                acks++
+                val elapsed = now() - windowStart
+                if (elapsed >= 1000) {
+                    _state.value = BikeState.Live(dashName, acks * 1000f / elapsed, lastKb, (ackMsTotal / acks).toInt())
+                    acks = 0
+                    ackMsTotal = 0L
+                    windowStart = now()
+                }
+            }
+
+            /** Pipelined mode: acks must come back in send order; anything else ends the experiment. */
+            fun onPipelinedFrame(f: NaviFrameView) {
+                if (f.serviceType != ServiceType.IMAGE_ACK) return onDashMessage(f)
+                val acked = ackSeq(f) ?: return
+                val i = inFlight.indexOfFirst { it.seq == acked }
+                when {
+                    i == 0 -> recordAck(now() - inFlight.removeFirst().sentAt)
+                    i > 0 -> fallBack("IMAGE_ACK $acked arrived before ${inFlight.first().seq}'s")
+                    else -> Unit // a frame already given up on
+                }
+            }
 
             while (running) {
                 val nav = NavigationState.snapshot.value
@@ -204,11 +259,31 @@ class DashEngine(
                 }
 
                 if (mapPaused) {
+                    inFlight.clear()
                     while (true) onDashMessage(incoming.tryReceive().getOrNull() ?: break)
                     if (incoming.isClosedForReceive) incoming.receive() // surfaces the link error
                     _state.value = BikeState.Paused(dashName)
                     delay(50)
                     continue
+                }
+
+                val pipelined = isPipelining
+                if (!pipelined) {
+                    inFlight.clear() // switched off mid-ride: late acks are ignored like any stale ack
+                } else {
+                    while (true) onPipelinedFrame(incoming.tryReceive().getOrNull() ?: break)
+                    if (incoming.isClosedForReceive) incoming.receive() // surfaces the link error
+                    val oldest = inFlight.firstOrNull()
+                    if (oldest != null && now() - oldest.sentAt >= ACK_TIMEOUT_MS) {
+                        fallBack("no IMAGE_ACK for ${oldest.seq} in $ACK_TIMEOUT_MS ms")
+                        continue
+                    }
+                    if (oldest != null && inFlight.size >= PIPELINE_DEPTH) {
+                        // Window full: wait for the oldest frame's ack (or its deadline).
+                        val f = withTimeoutOrNull(oldest.sentAt + ACK_TIMEOUT_MS - now()) { incoming.receiveCatching().getOrThrow() }
+                        if (f != null) onPipelinedFrame(f)
+                        continue
+                    }
                 }
 
                 val jpeg = screen.latestFrame()
@@ -237,6 +312,14 @@ class DashEngine(
                 sendImage(jpeg)
                 onFrameSent(jpeg)
                 lastKb = jpeg.size / 1024
+                if (pipelined) {
+                    inFlight.addLast(InFlight(sentSeq, sentAt))
+                    if (inFlight.size > 1 && pipelineStartedAt == 0L) {
+                        pipelineStartedAt = sentAt
+                        Logger.d("pipelining: ${inFlight.size} frames on the link")
+                    }
+                    continue
+                }
                 val acked = awaitImageAck(incoming, sentSeq, ACK_TIMEOUT_MS, onOtherFrame = ::onDashMessage)
                 if (!running) break
                 if (!acked) {
@@ -244,16 +327,7 @@ class DashEngine(
                     if (timeouts == 1 || timeouts % 10 == 0) Logger.e("session: no IMAGE_ACK for $sentSeq ($timeouts in a row)")
                     continue
                 }
-                timeouts = 0
-                ackMsTotal += now() - sentAt
-                acks++
-                val elapsed = now() - windowStart
-                if (elapsed >= 1000) {
-                    _state.value = BikeState.Live(dashName, acks * 1000f / elapsed, lastKb, (ackMsTotal / acks).toInt())
-                    acks = 0
-                    ackMsTotal = 0L
-                    windowStart = now()
-                }
+                recordAck(now() - sentAt)
             }
         } finally {
             runCatching { channel.close() }
@@ -282,6 +356,7 @@ class DashEngine(
                 }
             }
             VEHICLE_SPEED -> Unit
+            ServiceType.IMAGE_ACK -> Unit // late, for a frame already given up on
             else -> Logger.d("session: dash message service=${frame.serviceType} size=${frame.payload.size}")
         }
     }
@@ -315,6 +390,10 @@ class DashEngine(
         /** Repeat rate for an unchanged picture, so the dash never thinks the phone has gone. */
         const val KEEPALIVE_FPS = 5
         const val IDLE_POLL_MS = 15L
+        /** Frames on the link at once when pipelining. */
+        const val PIPELINE_DEPTH = 2
+        /** A link drop this soon after pipelining began is blamed on pipelining. */
+        const val PIPELINE_PROBATION_MS = 10_000L
     }
 }
 
@@ -328,12 +407,16 @@ internal suspend fun awaitImageAck(
     while (true) {
         val f = incoming.receiveCatching().getOrThrow()
         if (f.serviceType == ServiceType.IMAGE_ACK) {
-            val p = f.payload
-            val actual = if (p.size >= 2) (p[0].toInt() and 0xff) or ((p[1].toInt() and 0xff) shl 8) else null
-            if (actual == expectedSeq) break
+            if (ackSeq(f) == expectedSeq) break
         } else {
             onOtherFrame(f)
         }
     }
     true
 } == true
+
+/** The frame seq an IMAGE_ACK acknowledges (u16 LE), or null if it carries none. */
+internal fun ackSeq(f: NaviFrameView): Int? {
+    val p = f.payload
+    return if (p.size >= 2) (p[0].toInt() and 0xff) or ((p[1].toInt() and 0xff) shl 8) else null
+}

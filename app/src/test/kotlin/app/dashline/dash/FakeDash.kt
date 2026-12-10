@@ -32,6 +32,15 @@ class FakeDash(
     @Volatile var ackDelayMs = 0L
     /** Acks reply with this seq instead of the image's own, when set. */
     @Volatile var ackSeqOverride: Int? = null
+    /** Images whose ack never comes. */
+    @Volatile var dropAcksFor: Set<Int> = emptySet()
+    /** Holds each odd image's ack until the next image's, so acks arrive in swapped pairs. */
+    @Volatile var swapAckPairs = false
+    /** Most images the dash has had waiting for their acks at once ("frames on the link"). */
+    @Volatile var peakInFlight = 0
+        private set
+    private var inFlight = 0
+    private var heldAck: ByteArray? = null
     @Volatile var opens = 0
         private set
 
@@ -47,6 +56,7 @@ class FakeDash(
     override fun open() {
         inbound.clear()
         chunk = null
+        synchronized(this) { inFlight = 0; heldAck = null }
         closed = false
         opens++
         push(ServiceType.ESN_UPDATE, byteArrayOf(1, 2, 3, 4))
@@ -75,14 +85,30 @@ class FakeDash(
                 val clear = partNumber.encodeToByteArray() + nonce
                 push(ServiceType.SEC_DATA, ByteArray(clear.size) { (clear[it].toInt() xor 0x0a).toByte() })
             }
-            ServiceType.IMAGE -> if (autoAck) {
-                val seq = ackSeqOverride ?: f.imageSeq
-                val ack = byteArrayOf((seq and 0xff).toByte(), ((seq ushr 8) and 0xff).toByte())
-                if (ackDelayMs > 0) scheduler.schedule({ push(ServiceType.IMAGE_ACK, ack) }, ackDelayMs, TimeUnit.MILLISECONDS)
-                else push(ServiceType.IMAGE_ACK, ack)
+            ServiceType.IMAGE -> {
+                synchronized(this) { inFlight++; peakInFlight = maxOf(peakInFlight, inFlight) }
+                if (autoAck && f.imageSeq !in dropAcksFor) {
+                    val seq = ackSeqOverride ?: f.imageSeq
+                    val ack = byteArrayOf((seq and 0xff).toByte(), ((seq ushr 8) and 0xff).toByte())
+                    if (ackDelayMs > 0) scheduler.schedule({ ack(ack) }, ackDelayMs, TimeUnit.MILLISECONDS)
+                    else ack(ack)
+                }
             }
         }
     }
+
+    private fun ack(ack: ByteArray) {
+        val toSend = synchronized(this) {
+            inFlight--
+            if (!swapAckPairs) return@synchronized listOf(ack)
+            val held = heldAck
+            if (held == null) { heldAck = ack; emptyList() } else { heldAck = null; listOf(ack, held) }
+        }
+        toSend.forEach { push(ServiceType.IMAGE_ACK, it) }
+    }
+
+    /** Clears [peakInFlight], e.g. after a reconnect. */
+    fun resetPeak() = synchronized(this) { peakInFlight = inFlight }
 
     /** Queues a dash -> phone frame. */
     fun push(service: Int, payload: ByteArray) {
