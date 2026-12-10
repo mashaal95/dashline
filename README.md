@@ -30,4 +30,9 @@ signed with the local debug key). The Android Auto head unit certificate must be
 
 ## License
 Derived from Pillion. PolyForm Noncommercial 1.0.0 — see LICENSE.md.
+
 Required Notice: Copyright 2026 the Pillion authors.
+
+Third-party: dash frames are encoded with [libjpeg-turbo](https://libjpeg-turbo.org) 3.1.0
+(IJG and Modified BSD licences). This software is based in part on the work of the Independent JPEG
+Group. The full notices ship in the APK at `assets/licenses/libjpeg-turbo.txt`.

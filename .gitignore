@@ -6,3 +6,4 @@ local.properties
 .idea/
 # Android Auto head unit certificate (the public desktop-head-unit cert); copied in locally.
 app/src/main/assets/aa/
+.cxx/

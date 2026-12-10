@@ -16,3 +16,5 @@ dependencyResolutionManagement {
 }
 
 include(":app")
+// Test-only: libjpeg-turbo (TurboJPEG) built from source, for the on-device encoder benchmark.
+include(":turbojpeg")

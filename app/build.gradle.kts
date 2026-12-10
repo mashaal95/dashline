@@ -7,6 +7,8 @@ plugins {
 android {
     namespace = "app.dashline"
     compileSdk = libs.versions.android.compileSdk.get().toInt()
+    // Same NDK as :turbojpeg, so packaging can strip its native library.
+    ndkVersion = "27.0.12077973"
 
     defaultConfig {
         applicationId = "app.dashline"
@@ -15,6 +17,14 @@ android {
         targetSdk = libs.versions.android.targetSdk.get().toInt()
         versionCode = 1
         versionName = libs.versions.app.versionName.get()
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+    sourceSets {
+        // Test helpers (synthetic frames, PSNR) shared by the JVM tests and the on-device tests.
+        getByName("test").kotlin.srcDir("src/sharedTest/kotlin")
+        getByName("androidTest").kotlin.srcDir("src/sharedTest/kotlin")
+        // The on-device tests compare against the same v1 reference pictures as the JVM tests.
+        getByName("androidTest").assets.srcDir("src/test/resources/golden")
     }
     buildFeatures {
         compose = true
@@ -37,7 +47,18 @@ android {
             // Sideloaded personal build: sign with the local debug key so it installs directly.
             signingConfig = signingConfigs.getByName("debug")
         }
+        // Release-speed code without R8, for on-device benchmarks: ./gradlew :app:connectedCheck -Pbenchmark
+        create("benchmark") {
+            initWith(getByName("release"))
+            isMinifyEnabled = false
+            isShrinkResources = false
+            isDebuggable = false
+            // Installs beside the rider's own Dashline instead of replacing it.
+            applicationIdSuffix = ".bench"
+            matchingFallbacks += listOf("release")
+        }
     }
+    testBuildType = if (project.hasProperty("benchmark")) "benchmark" else "debug"
     testOptions {
         unitTests {
             // Robolectric reads the merged assets (the AA head unit certificate) and resources.
@@ -68,7 +89,12 @@ dependencies {
     implementation(compose.ui)
     implementation(libs.material.icons.core)
     implementation(libs.kotlinx.coroutines.android)
+    implementation(project(":turbojpeg"))
 
     testImplementation(libs.junit)
     testImplementation(libs.robolectric)
+
+    androidTestImplementation(libs.junit)
+    androidTestImplementation(libs.androidx.test.runner)
+    androidTestImplementation(libs.androidx.test.ext.junit)
 }

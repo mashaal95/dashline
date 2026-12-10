@@ -3,7 +3,7 @@ package app.dashline.aa
 import app.dashline.testing.Golden
 import app.dashline.testing.ReferenceImages
 import app.dashline.testing.SyntheticFrame
-import app.dashline.testing.decodeArgb
+import app.dashline.testing.i420ToNv21
 import app.dashline.testing.psnr
 import app.dashline.testing.sha256
 import org.junit.Assert.assertArrayEquals
@@ -15,9 +15,12 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.GraphicsMode
 
 /**
- * Fingerprints the v1 frame pipeline: crop + bilinear scale + YUV->RGB, pixel-exact, for both plane
- * layouts, padded strides, both dash sizes and the right-edge crop. Also records reference PNGs so a
- * new encoder can be held to "looks the same" (PSNR) rather than "same bytes".
+ * The frame pipeline's scaler: crop + scale straight to planar I420 (JFIF YCbCr).
+ * Fingerprinted as NV21 (the layout the first YUV cut produced) so the golden carries over unchanged.
+ *
+ * Held to v1: the reference PNGs recorded from v1's RGB pipeline (golden/decoder-*.png) must be
+ * reproduced near-losslessly before JPEG. The JPEG step itself (TurboJPEG, or the platform's YUV
+ * encoder) only exists on a real device; see androidTest DecoderOnDeviceTest.
  */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -32,44 +35,58 @@ class AaVideoDecoderTest {
         Case("nv12-crop120-480x240", SyntheticFrame(semiPlanar = true), 480, 240, 120),
     )
 
-    private fun argb(decoder: AaVideoDecoder, c: Case): IntArray {
+    private fun nv21(decoder: AaVideoDecoder, c: Case): ByteArray {
         decoder.cropRight = c.crop
         val (y, u, v) = c.frame.planes()
-        return decoder.toArgb(c.frame.width, c.frame.height, y, u, v, c.outW, c.outH).copyOf()
+        return i420ToNv21(decoder.toI420(c.frame.width, c.frame.height, y, u, v, c.outW, c.outH), c.outW, c.outH)
+    }
+
+    /** JFIF YCbCr (NV21, nearest chroma) back to ARGB, for comparing against the v1 references. */
+    private fun nv21ToArgb(nv21: ByteArray, w: Int, h: Int): IntArray = IntArray(w * h) { i ->
+        val r = i / w; val c = i % w
+        val yy = nv21[i].toInt() and 0xff
+        val ci = w * h + (r / 2) * w + (c / 2) * 2
+        val cr = (nv21[ci].toInt() and 0xff) - 128
+        val cb = (nv21[ci + 1].toInt() and 0xff) - 128
+        fun clamp(x: Double) = x.toInt().coerceIn(0, 255)
+        (0xff shl 24) or (clamp(yy + 1.402 * cr + 0.5) shl 16) or (clamp(yy - 0.344136 * cb - 0.714136 * cr + 0.5) shl 8) or clamp(yy + 1.772 * cb + 0.5)
     }
 
     @Test
-    fun scaledPixels_areStable() {
+    fun scaledPicture_isStable() {
         val lines = cases.map { c ->
-            val pixels = argb(AaVideoDecoder(), c)
-            assertEquals(c.outW * c.outH, pixels.size)
-            ReferenceImages.record("decoder-${c.name}", pixels, c.outW, c.outH)
-            val probes = listOf(0, c.outW / 2, c.outW * c.outH / 2 + 7, pixels.size - 1).joinToString(" ") { "%08x".format(pixels[it]) }
-            "${c.name} sha=${pixels.sha256()} probes=$probes"
+            val out = nv21(AaVideoDecoder(), c)
+            assertEquals(c.outW * c.outH * 3 / 2, out.size)
+            "${c.name} sha=${out.sha256()}"
         }
-        Golden.check("decoder-pixels", lines.joinToString("\n"))
+        Golden.check("decoder-nv21", lines.joinToString("\n"))
+    }
+
+    @Test
+    fun scaledPicture_matchesV1BeforeJpeg() {
+        for (c in cases) {
+            val db = psnr(ReferenceImages.load("decoder-${c.name}"), nv21ToArgb(nv21(AaVideoDecoder(), c), c.outW, c.outH))
+            assertTrue("${c.name}: scaled picture vs v1 = $db dB", db >= 38.0)
+        }
     }
 
     @Test
     fun oneDecoder_handlesGeometryChangesBetweenFrames() {
         // Crop, size and layout changes mid-session must give exactly what a fresh decoder gives.
         val shared = AaVideoDecoder()
-        for (c in cases + cases.reversed()) assertArrayEquals(c.name, argb(AaVideoDecoder(), c), argb(shared, c))
+        for (c in cases + cases.reversed()) assertArrayEquals(c.name, nv21(AaVideoDecoder(), c), nv21(shared, c))
     }
 
     @Test
-    fun jpeg_isDashSized_andCloseToTheScaledPicture() {
-        val lines = cases.map { c ->
-            val decoder = AaVideoDecoder().apply { outputWidth = c.outW; outputHeight = c.outH; cropRight = c.crop }
-            val reference = argb(decoder, c)
-            val (y, u, v) = c.frame.planes()
-            val jpeg = decoder.toJpeg(c.frame.width, c.frame.height, y, u, v)
-            val (pixels, size) = decodeArgb(jpeg)
-            assertEquals(c.outW to c.outH, size)
-            val db = psnr(reference, pixels)
-            assertTrue("${c.name}: JPEG q70 PSNR $db dB", db > 30.0)
-            "${c.name} q70 psnr>=30 size<=${(jpeg.size / 4096 + 1) * 4}KB"
-        }
-        Golden.check("decoder-jpeg", lines.joinToString("\n"))
+    fun layouts_agree() {
+        // The same picture in planar, semi-planar and padded layouts scales identically.
+        val a = nv21(AaVideoDecoder(), cases[0]); val b = nv21(AaVideoDecoder(), cases[1]); val c = nv21(AaVideoDecoder(), cases[2])
+        assertArrayEquals(a, b); assertArrayEquals(a, c)
+    }
+
+    @Test
+    fun withoutTheNativeLibrary_encoderFallsBackToThePlatform() {
+        // JVM tests have no ARM TurboJPEG build: exactly the case the fallback is for.
+        JpegEncoder.create().use { assertEquals("platform", it.name) }
     }
 }
