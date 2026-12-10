@@ -1,0 +1,14 @@
+svc=81 pdt=0 0100
+svc=33 pdt=1 1c07000100000000
+svc=84 pdt=1 0a0b0c0d
+svc=2 pdt=0 0000
+svc=31 pdt=0 0100
+svc=10 pdt=0 0000
+svc=11 pdt=0 0000
+svc=13 pdt=0 0100
+svc=12 pdt=0 0000
+svc=14 pdt=1 07190600302e32206d69
+svc=3 pdt=1 
+svc=17 pdt=1 00000000036d7068
+svc=13 pdt=0 0100
+svc=12 pdt=0 0100

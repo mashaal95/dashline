@@ -1,0 +1,5 @@
+clear ch=0 flags=3 000100010002
+clear ch=0 flags=3 0003
+clear ch=0 flags=3 00040800
+enc ch=0 flags=11 000c08d209
+enc ch=3 flags=15 00080800

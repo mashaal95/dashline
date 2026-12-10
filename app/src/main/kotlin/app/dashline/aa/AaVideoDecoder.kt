@@ -125,11 +125,35 @@ class AaVideoDecoder {
         }
     }
 
+    /** One plane of a YUV420 frame, as [Image.Plane] reports it. */
+    internal class Plane(val buffer: ByteBuffer, val pixelStride: Int, val rowStride: Int)
+
     private fun toJpeg(image: Image): ByteArray {
+        val (yp, up, vp) = image.planes
+        return toJpeg(
+            image.width, image.height,
+            Plane(yp.buffer, yp.pixelStride, yp.rowStride),
+            Plane(up.buffer, up.pixelStride, up.rowStride),
+            Plane(vp.buffer, vp.pixelStride, vp.rowStride),
+        )
+    }
+
+    /** The dash JPEG for one decoded frame. Split from [Image] so tests can feed synthetic planes. */
+    internal fun toJpeg(width: Int, height: Int, yp: Plane, up: Plane, vp: Plane): ByteArray {
         val outW = outputWidth
         val outH = outputHeight
-        val (yp, up, vp) = image.planes
-        prepareGeometry(image, outW, outH, yp.pixelStride, yp.rowStride, up.pixelStride, up.rowStride, vp.pixelStride, vp.rowStride)
+        val pixels = toArgb(width, height, yp, up, vp, outW, outH)
+        val bmp = bitmap?.takeIf { it.width == outW && it.height == outH }
+            ?: Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888).also { bitmap?.recycle(); bitmap = it }
+        bmp.setPixels(pixels, 0, outW, 0, 0, outW, outH)
+        jpeg.reset()
+        bmp.compress(Bitmap.CompressFormat.JPEG, jpegQuality, jpeg)
+        return jpeg.toByteArray()
+    }
+
+    /** Crops, scales (bilinear luma) and converts to ARGB at the dash's size. */
+    internal fun toArgb(width: Int, height: Int, yp: Plane, up: Plane, vp: Plane, outW: Int, outH: Int): IntArray {
+        prepareGeometry(width, height, outW, outH, yp.pixelStride, yp.rowStride, up.pixelStride, up.rowStride, vp.pixelStride, vp.rowStride)
         y = copy(yp.buffer, y); u = copy(up.buffer, u); v = copy(vp.buffer, v)
         val yMax = y.size - 1
         if (argb.size != outW * outH) argb = IntArray(outW * outH)
@@ -160,24 +184,19 @@ class AaVideoDecoder {
                 argb[i++] = (0xff shl 24) or (red shl 16) or (green shl 8) or blue
             }
         }
-        val bmp = bitmap?.takeIf { it.width == outW && it.height == outH }
-            ?: Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888).also { bitmap?.recycle(); bitmap = it }
-        bmp.setPixels(argb, 0, outW, 0, 0, outW, outH)
-        jpeg.reset()
-        bmp.compress(Bitmap.CompressFormat.JPEG, jpegQuality, jpeg)
-        return jpeg.toByteArray()
+        return argb
     }
 
     /** Maps each output pixel to its source pixels; rebuilt only when the crop or sizes change. */
     private fun prepareGeometry(
-        image: Image, outW: Int, outH: Int,
+        width: Int, height: Int, outW: Int, outH: Int,
         yPix: Int, yRow: Int, uPix: Int, uRow: Int, vPix: Int, vRow: Int,
     ) {
-        val key = "${image.width}x${image.height}|$outW x$outH|$cropRight|$yPix,$yRow,$uPix,$uRow,$vPix,$vRow"
+        val key = "${width}x${height}|$outW x$outH|$cropRight|$yPix,$yRow,$uPix,$uRow,$vPix,$vRow"
         if (key == geometryKey) return
         geometryKey = key
-        val contentW = image.width - WIDTH_MARGIN
-        val contentH = image.height - HEIGHT_MARGIN
+        val contentW = width - WIDTH_MARGIN
+        val contentH = height - HEIGHT_MARGIN
         // Hiding the right edge keeps the dash's shape by trimming top and bottom to match.
         val srcW = (contentW - cropRight).coerceIn(contentW / 2, contentW) and 1.inv()
         val srcH = (srcW * outH / outW).coerceAtMost(contentH) and 1.inv()

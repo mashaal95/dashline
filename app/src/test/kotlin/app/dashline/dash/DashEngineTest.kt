@@ -1,0 +1,265 @@
+package app.dashline.dash
+
+import app.dashline.nav.NavigationSnapshot
+import app.dashline.nav.NavigationState
+import app.dashline.testing.Golden
+import app.dashline.testing.awaitTrue
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import org.junit.After
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import java.util.concurrent.CopyOnWriteArrayList
+
+/**
+ * Fingerprints the v1 dash session (DashEngine) against a scripted dash: what goes on the wire, in
+ * what order, and how it paces, pauses, times out and reconnects. Real time; each test is short.
+ */
+@RunWith(RobolectricTestRunner::class)
+class DashEngineTest {
+    private class FakeSource(@Volatile var frame: ByteArray?) : FrameSource {
+        val resizes = CopyOnWriteArrayList<Pair<Int, Int>>()
+        @Volatile var starts = 0
+        @Volatile var stops = 0
+        override fun start() { starts++ }
+        override fun latestFrame(): ByteArray? = frame
+        override fun stop() { stops++ }
+        override fun resizeOutput(width: Int, height: Int) { resizes += width to height }
+    }
+
+    private val jpegA = byteArrayOf(-1, -40, 0x0a, 0x0a, -1, -39)
+    private val jpegB = byteArrayOf(-1, -40, 0x0b, 0x0b, 0x0b, -1, -39)
+    private lateinit var scope: CoroutineScope
+    private var engine: DashEngine? = null
+
+    private val route = NavigationSnapshot(
+        active = true,
+        turnIcon = NavigationSnapshot.TURN_ICON_RIGHT,
+        nextTurnDistance = 300f,
+        nextTurnUnit = "m",
+        nextRoadName = "King Street",
+        remainingDistance = 12.5f,
+        remainingUnit = "km",
+        remainingTimeMinutes = 18,
+        etaMinutesAfterMidnight = 8 * 60 + 9,
+        bannerText = "12.5 km · 18 min · ETA 8:09am",
+    )
+
+    @Before fun setUp() {
+        NavigationState.clear()
+        scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    }
+
+    @After fun tearDown() {
+        engine?.stop()
+        scope.cancel()
+        NavigationState.clear()
+    }
+
+    private fun start(dash: FakeDash, source: FrameSource, fps: Int = 30): DashEngine =
+        DashEngine(dash, source, maxFps = { fps }).also { engine = it; it.start(scope) }
+
+    private fun transcriptUntilImage(dash: FakeDash, n: Int): String {
+        val out = StringBuilder()
+        var images = 0
+        for (f in dash.sent) {
+            out.append(f).append('\n')
+            if (f.service == ServiceType.IMAGE && ++images == n) break
+        }
+        return out.toString()
+    }
+
+    @Test
+    fun idle_streamsFullScreenImagesWithRisingSeq() {
+        val dash = FakeDash()
+        val source = FakeSource(jpegA)
+        val e = start(dash, source)
+        awaitTrue(message = "6 images") { dash.images.size >= 6 }
+        e.stop()
+
+        val images = dash.images.take(6)
+        assertEquals((1..6).toList(), images.map { it.imageSeq })
+        assertTrue(images.all { it.imageType == 3 })
+        images.forEach { assertArrayEquals(jpegA, it.jpeg) }
+        assertEquals(listOf(480 to 240), source.resizes.toList())
+        assertEquals(1, source.starts)
+        Golden.check("engine-idle", transcriptUntilImage(dash, 6))
+    }
+
+    /** v1 re-sends an unchanged picture at the full frame rate. Optimisation #1 changes this. */
+    @Test
+    fun v1_resendsUnchangedFramesAtFullRate() {
+        val dash = FakeDash()
+        start(dash, FakeSource(jpegA), fps = 20)
+        awaitTrue(message = "first image") { dash.images.isNotEmpty() }
+        Thread.sleep(1_000)
+        val sent = dash.images.size
+        assertTrue("expected ~20 identical frames in 1 s, got $sent", sent in 14..24)
+    }
+
+    @Test
+    fun maxFps_capsTheSendRate() {
+        val dash = FakeDash()
+        start(dash, FakeSource(jpegA), fps = 5)
+        awaitTrue(message = "first image") { dash.images.isNotEmpty() }
+        val first = dash.images.first().atMs
+        Thread.sleep(1_100)
+        val inWindow = dash.images.count { it.atMs - first < 1_000 }
+        assertTrue("expected ~5 frames in 1 s at 5 fps, got $inWindow", inWindow in 4..6)
+        val gaps = dash.images.zipWithNext { a, b -> b.atMs - a.atMs }
+        assertTrue("frames closer than 1/fps: $gaps", gaps.all { it >= 190 })
+    }
+
+    @Test
+    fun navigating_announcesRouteThenSendsTurnInfoBeforeEveryImage() {
+        NavigationState.update(route)
+        val dash = FakeDash()
+        start(dash, FakeSource(jpegA))
+        awaitTrue(message = "4 images") { dash.images.size >= 4 }
+
+        val afterHandshake = dash.sent.dropWhile { it.service != ServiceType.ROUTE_CALC_PROGRESS }
+        afterHandshake.forEachIndexed { i, f ->
+            if (f.service == ServiceType.IMAGE) {
+                assertEquals(0, f.imageType)
+                assertEquals(ServiceType.NAVIGATION_INFO, afterHandshake[i - 1].service)
+            }
+        }
+        Golden.check("engine-navigating", transcriptUntilImage(dash, 4))
+    }
+
+    @Test
+    fun newManoeuvre_advancesTheTurnList() {
+        NavigationState.update(route)
+        val dash = FakeDash()
+        start(dash, FakeSource(jpegA))
+        awaitTrue(message = "2 images") { dash.images.size >= 2 }
+        val mark = dash.sent.size
+        NavigationState.update(route.copy(turnIcon = NavigationSnapshot.TURN_ICON_LEFT, nextRoadName = "Queen Street", nextTurnDistance = 1.2f, nextTurnUnit = "km"))
+        awaitTrue(message = "turn index 1") {
+            dash.sent.drop(mark).any { it.service == ServiceType.ACTIVE_TBT_INDEX && it.payload.contentEquals(byteArrayOf(1, 0)) }
+        }
+        val tail = dash.sent.drop(mark).map { it.service }
+        val list = tail.indexOf(ServiceType.TBT_LIST)
+        assertEquals(listOf(ServiceType.TBT_LIST, ServiceType.TBT_LIST_DATA, ServiceType.ACTIVE_TBT_INDEX), tail.subList(list, list + 3))
+        val row = dash.sent.drop(mark).first { it.service == ServiceType.TBT_LIST_DATA }.payload
+        assertEquals(1, row[0].toInt()) // index 1
+        assertEquals(NavigationSnapshot.TURN_ICON_LEFT, row[2])
+    }
+
+    @Test
+    fun routeEnding_sendsNavStatusOff_andSwitchesToFullScreen() {
+        NavigationState.update(route)
+        val dash = FakeDash()
+        start(dash, FakeSource(jpegA))
+        awaitTrue(message = "2 images") { dash.images.size >= 2 }
+        val mark = dash.sent.size
+        NavigationState.clear()
+        awaitTrue(message = "full-screen image") { dash.sent.drop(mark).any { it.service == ServiceType.IMAGE && it.imageType == 3 } }
+        assertTrue(dash.sent.drop(mark).any { it.service == ServiceType.NAV_STATUS && it.payload.contentEquals(byteArrayOf(0, 0)) })
+    }
+
+    @Test
+    fun newPicture_isSentAsSoonAsItIsLatest() {
+        val dash = FakeDash()
+        val source = FakeSource(jpegA)
+        start(dash, source)
+        awaitTrue(message = "first image") { dash.images.isNotEmpty() }
+        source.frame = jpegB
+        awaitTrue(message = "picture B") { dash.images.any { it.jpeg.contentEquals(jpegB) } }
+    }
+
+    @Test
+    fun noPicture_sendsNothingUntilOneExists() {
+        val dash = FakeDash()
+        val source = FakeSource(null)
+        val e = start(dash, source)
+        awaitTrue(message = "live") { e.state.value is BikeState.Live }
+        Thread.sleep(300)
+        assertEquals(0, dash.images.size)
+        source.frame = jpegA
+        awaitTrue(message = "first image") { dash.images.isNotEmpty() }
+    }
+
+    @Test
+    fun dashSwitchingScreens_pausesAndResumesTheMap() {
+        val dash = FakeDash()
+        val e = start(dash, FakeSource(jpegA))
+        awaitTrue(message = "3 images") { dash.images.size >= 3 }
+        dash.push(ServiceType.STOP_CONTENT_REQUEST, byteArrayOf(1))
+        awaitTrue(message = "IMAGE_STOPPED") { dash.sent.any { it.service == ServiceType.IMAGE_STOPPED } }
+        awaitTrue(message = "paused state") { e.state.value is BikeState.Paused }
+        val pausedAt = dash.images.size
+        Thread.sleep(300)
+        assertEquals("no map while the dash shows another screen", pausedAt, dash.images.size)
+
+        dash.push(ServiceType.START_CONTENT_REQUEST, byteArrayOf(1))
+        awaitTrue(message = "resumed images") { dash.images.size > pausedAt }
+        awaitTrue(message = "live state") { e.state.value is BikeState.Live }
+    }
+
+    @Test
+    fun missingOrWrongAck_waitsTheFullTimeoutBeforeTheNextFrame() {
+        val dash = FakeDash()
+        dash.ackSeqOverride = 999 // acks arrive, but for the wrong frame
+        start(dash, FakeSource(jpegA))
+        awaitTrue(message = "2 images", timeoutMs = 6_000) { dash.images.size >= 2 }
+        val gap = dash.images[1].atMs - dash.images[0].atMs
+        assertTrue("v1 is stop-and-wait with a 2 s ack timeout; gap was $gap ms", gap in 1_900..3_000)
+        assertEquals(2, dash.images[1].imageSeq)
+    }
+
+    @Test
+    fun slowAck_holdsTheNextFrame() {
+        val dash = FakeDash()
+        dash.ackDelayMs = 250
+        start(dash, FakeSource(jpegA))
+        awaitTrue(message = "3 images") { dash.images.size >= 3 }
+        val gaps = dash.images.take(3).zipWithNext { a, b -> b.atMs - a.atMs }
+        assertTrue("one frame in flight at a time: $gaps", gaps.all { it >= 240 })
+    }
+
+    @Test
+    fun droppedLink_reconnectsAndRestartsSeq() {
+        val dash = FakeDash()
+        val e = start(dash, FakeSource(jpegA))
+        awaitTrue(message = "3 images") { dash.images.size >= 3 }
+        val mark = dash.sent.size
+        dash.close()
+        awaitTrue(message = "reconnect", timeoutMs = 6_000) { dash.opens >= 2 && dash.sent.drop(mark).any { it.service == ServiceType.IMAGE } }
+        assertEquals(1, dash.sent.drop(mark).first { it.service == ServiceType.IMAGE }.imageSeq)
+        assertTrue(dash.sent.drop(mark).any { it.service == ServiceType.ESN_ACK })
+        awaitTrue(message = "live") { e.state.value is BikeState.Live }
+    }
+
+    @Test
+    fun stop_endsTheSession() {
+        val dash = FakeDash()
+        val source = FakeSource(jpegA)
+        val e = start(dash, source)
+        awaitTrue(message = "image") { dash.images.isNotEmpty() }
+        e.stop()
+        awaitTrue(message = "off") { e.state.value == BikeState.Off }
+        awaitTrue(message = "source stopped") { source.stops == 1 }
+        val n = dash.sent.size
+        Thread.sleep(200)
+        assertEquals(n, dash.sent.size)
+    }
+
+    @Test
+    fun liveState_reportsRateAndAckTime() {
+        val dash = FakeDash()
+        dash.ackDelayMs = 20
+        val e = start(dash, FakeSource(jpegA), fps = 10)
+        awaitTrue(message = "measured fps", timeoutMs = 4_000) { (e.state.value as? BikeState.Live)?.fps?.let { it > 0f } == true }
+        val live = e.state.value as BikeState.Live
+        assertTrue("fps ${live.fps}", live.fps in 6f..12f)
+        assertTrue("ack ${live.ackMs}", live.ackMs in 15..200)
+    }
+}

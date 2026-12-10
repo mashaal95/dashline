@@ -38,6 +38,17 @@ android {
             signingConfig = signingConfigs.getByName("debug")
         }
     }
+    testOptions {
+        unitTests {
+            // Robolectric reads the merged assets (the AA head unit certificate) and resources.
+            isIncludeAndroidResources = true
+            all {
+                // ./gradlew :app:testDebugUnitTest -PupdateGoldens rewrites the golden fingerprints.
+                it.systemProperty("dashline.updateGoldens", project.hasProperty("updateGoldens").toString())
+                it.systemProperty("dashline.goldenDir", file("src/test/resources/golden").absolutePath)
+            }
+        }
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -57,4 +68,7 @@ dependencies {
     implementation(compose.ui)
     implementation(libs.material.icons.core)
     implementation(libs.kotlinx.coroutines.android)
+
+    testImplementation(libs.junit)
+    testImplementation(libs.robolectric)
 }

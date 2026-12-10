@@ -1,0 +1,1 @@
+NavigationSnapshot(active=true, turnIcon=35, nextTurnDistance=350.0, nextTurnUnit=m, nextRoadName=King Street, remainingDistance=12.4, remainingUnit=km, remainingTimeMinutes=0, etaMinutesAfterMidnight=-1, bannerText=12.4 km, countdownFromMs=0, approachMetersPerSecond=0.0)
