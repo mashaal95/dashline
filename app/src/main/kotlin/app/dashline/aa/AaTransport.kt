@@ -2,7 +2,6 @@ package app.dashline.aa
 
 import android.content.Context
 import android.util.Base64
-import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.IOException
 import java.io.OutputStream
@@ -37,7 +36,6 @@ class AaTransport(private val context: Context) {
     private lateinit var output: OutputStream
     private lateinit var engine: SSLEngine
     private var encrypted = false
-    private val partial = HashMap<Int, ByteArrayOutputStream>()
     private val sendLock = Any()
 
     fun connect(timeoutMs: Int) {
@@ -103,34 +101,47 @@ class AaTransport(private val context: Context) {
 
     /** Sends one message; [control] marks a control-type id (1..26) sent on a service channel. */
     fun send(channel: Int, id: Int, body: ByteArray, control: Boolean = false) {
-        val plain = ByteArray(2 + body.size)
-        plain[0] = (id shr 8).toByte()
-        plain[1] = id.toByte()
-        System.arraycopy(body, 0, plain, 2, body.size)
         synchronized(sendLock) {
-            val wire = if (encrypted) encrypt(plain) else plain
             val flags = FLAG_FIRST or FLAG_LAST or (if (encrypted) FLAG_ENCRYPTED else 0) or (if (control) FLAG_CONTROL else 0)
-            writeFrame(channel, flags, wire)
+            writeFrame(channel, flags, id, body, seal = encrypted)
         }
     }
 
     private fun sendPlain(channel: Int, id: Int, body: ByteArray) {
-        val plain = ByteArray(2 + body.size)
-        plain[0] = (id shr 8).toByte()
-        plain[1] = id.toByte()
-        System.arraycopy(body, 0, plain, 2, body.size)
-        synchronized(sendLock) { writeFrame(channel, FLAG_FIRST or FLAG_LAST, plain) }
+        synchronized(sendLock) { writeFrame(channel, FLAG_FIRST or FLAG_LAST, id, body, seal = false) }
     }
 
-    private fun writeFrame(channel: Int, flags: Int, payload: ByteArray) {
-        check(payload.size <= 0xffff) { "message too large for one frame" }
-        val frame = ByteArray(4 + payload.size)
-        frame[0] = channel.toByte()
-        frame[1] = flags.toByte()
-        frame[2] = (payload.size shr 8).toByte()
-        frame[3] = payload.size.toByte()
-        System.arraycopy(payload, 0, frame, 4, payload.size)
-        output.write(frame) // one write: header and body in a single TCP segment (Nagle is off)
+    // Send side, touched only with [sendLock] held: the frame is built (and encrypted) in place in
+    // one reused buffer, behind room for its 4-byte header, then written with a single call.
+    private val frameOut = Assembly(4 * 1024)
+    private val idOut = ByteBuffer.allocate(2)
+
+    private fun writeFrame(channel: Int, flags: Int, id: Int, body: ByteArray, seal: Boolean) {
+        val out = frameOut
+        out.length = HEADER
+        if (seal) {
+            idOut.clear(); idOut.put((id shr 8).toByte()).put(id.toByte()); idOut.flip()
+            val srcs = arrayOf(idOut, ByteBuffer.wrap(body))
+            while (srcs[0].hasRemaining() || srcs[1].hasRemaining()) {
+                val dst = out.room(engine.session.packetBufferSize)
+                val result = engine.wrap(srcs, dst)
+                check(result.status == SSLEngineResult.Status.OK) { "TLS wrap ${result.status}" }
+                out.length = dst.position()
+            }
+        } else {
+            out.ensure(2 + body.size)
+            out.bytes[out.length] = (id shr 8).toByte()
+            out.bytes[out.length + 1] = id.toByte()
+            System.arraycopy(body, 0, out.bytes, out.length + 2, body.size)
+            out.length += 2 + body.size
+        }
+        val size = out.length - HEADER
+        check(size <= 0xffff) { "message too large for one frame" }
+        out.bytes[0] = channel.toByte()
+        out.bytes[1] = flags.toByte()
+        out.bytes[2] = (size shr 8).toByte()
+        out.bytes[3] = size.toByte()
+        output.write(out.bytes, 0, out.length) // one write: header and body in a single TCP segment (Nagle is off)
     }
 
     /** Blocks for the next complete message, reassembling multi-frame ones per channel. */
@@ -142,15 +153,18 @@ class AaTransport(private val context: Context) {
             val first = flags and FLAG_FIRST != 0
             val last = flags and FLAG_LAST != 0
             if (first && !last) input.readInt() // total length; we just append until LAST
-            val raw = ByteArray(size).also { input.readFully(it) }
-            val data = if (flags and FLAG_ENCRYPTED != 0) decrypt(raw) else raw
-            if (first && last) return message(channel, flags, data)
-            val buffer = if (first) ByteArrayOutputStream().also { partial[channel] = it }
-            else partial[channel] ?: throw IOException("continuation without a first frame on channel $channel")
-            buffer.write(data)
+            if (raw.size < size) raw = ByteArray(maxOf(size, raw.size * 2))
+            input.readFully(raw, 0, size)
+            val target = when {
+                first && last -> single
+                first -> (spare.remove(channel) ?: Assembly(INITIAL_ASSEMBLY)).also { partial[channel]?.let { old -> spare[channel] = old }; partial[channel] = it }
+                else -> partial[channel] ?: throw IOException("continuation without a first frame on channel $channel")
+            }
+            if (first) target.length = 0
+            if (flags and FLAG_ENCRYPTED != 0) decryptInto(target, size) else target.append(raw, size)
             if (last) {
-                partial.remove(channel)
-                return message(channel, flags, buffer.toByteArray())
+                if (!first) partial.remove(channel)?.let { spare[channel] = it }
+                return message(channel, flags, target.bytes.copyOf(target.length))
             }
         }
     }
@@ -161,40 +175,45 @@ class AaTransport(private val context: Context) {
         return Message(channel, flags, id, data, 2)
     }
 
-    // Reused across messages: video arrives at up to 30 messages a second, each several TLS
-    // records, and fresh 16 KB buffers per record were pure garbage-collector churn.
-    private var netOut: ByteBuffer? = null
-    private var appIn: ByteBuffer? = null
-    private val encOut = ByteArrayOutputStream(1024)
-    private val decOut = ByteArrayOutputStream(64 * 1024)
+    // Receive side, touched only by the single receive thread. Video arrives at up to 30 messages a
+    // second, each several TLS records: a frame is read into one reused buffer and decrypted straight
+    // into a reused assembly buffer, so the only allocation per message is its exact-size payload.
+    private var raw = ByteArray(16 * 1024)
+    private val single = Assembly(INITIAL_ASSEMBLY)
+    private val partial = HashMap<Int, Assembly>()
+    private val spare = HashMap<Int, Assembly>()
 
-    /** Called with [sendLock] held. */
-    private fun encrypt(plain: ByteArray): ByteArray {
-        val src = ByteBuffer.wrap(plain)
-        val net = netOut ?: ByteBuffer.allocate(engine.session.packetBufferSize).also { netOut = it }
-        encOut.reset()
+    private fun decryptInto(target: Assembly, size: Int) {
+        val src = ByteBuffer.wrap(raw, 0, size)
         while (src.hasRemaining()) {
-            net.clear()
-            val result = engine.wrap(src, net)
-            check(result.status == SSLEngineResult.Status.OK) { "TLS wrap ${result.status}" }
-            encOut.write(net.array(), 0, net.position())
-        }
-        return encOut.toByteArray()
-    }
-
-    /** Only the single receive thread decrypts. */
-    private fun decrypt(record: ByteArray): ByteArray {
-        val src = ByteBuffer.wrap(record)
-        val app = appIn ?: ByteBuffer.allocate(engine.session.applicationBufferSize + 64).also { appIn = it }
-        decOut.reset()
-        while (src.hasRemaining()) {
-            app.clear()
-            val result = engine.unwrap(src, app)
+            val dst = target.room(engine.session.applicationBufferSize + 64)
+            val result = engine.unwrap(src, dst)
             if (result.status == SSLEngineResult.Status.BUFFER_UNDERFLOW) throw IOException("partial TLS record in a frame")
             check(result.status == SSLEngineResult.Status.OK) { "TLS unwrap ${result.status}" }
-            decOut.write(app.array(), 0, app.position())
+            target.length = dst.position()
         }
-        return decOut.toByteArray()
+    }
+
+    /** A growable byte array with a fill level, reused message after message. */
+    private class Assembly(initial: Int) {
+        var bytes = ByteArray(initial)
+        var length = 0
+
+        fun ensure(extra: Int) {
+            if (length + extra > bytes.size) bytes = bytes.copyOf(maxOf(bytes.size * 2, length + extra))
+        }
+
+        fun append(src: ByteArray, n: Int) {
+            ensure(n)
+            System.arraycopy(src, 0, bytes, length, n)
+            length += n
+        }
+
+        /** The free space after [length] as a ByteBuffer whose position is the absolute fill level. */
+        fun room(atLeast: Int): ByteBuffer {
+            ensure(atLeast)
+            return ByteBuffer.wrap(bytes, length, bytes.size - length)
+        }
     }
 
     private fun sslContext(): SSLContext {
@@ -222,6 +241,8 @@ class AaTransport(private val context: Context) {
         const val HOST = "127.0.0.1"
         const val PORT = 5277
         const val HANDSHAKE_TIMEOUT_MS = 5_000
+        private const val HEADER = 4
+        private const val INITIAL_ASSEMBLY = 64 * 1024
         const val CERT_ASSET = "aa/cert.pem"
         const val KEY_ASSET = "aa/key.pem"
 
