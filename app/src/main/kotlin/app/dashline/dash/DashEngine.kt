@@ -133,6 +133,8 @@ class DashEngine(
 
     @Volatile private var dashRequestedContent = false
     @Volatile private var mapPaused = false
+    /** The last picture put on the link (by identity), to tell a new picture from a repeat. */
+    @Volatile private var lastSentFrame: ByteArray? = null
 
     private suspend fun streamLoop(reader: FrameReader) = coroutineScope {
         val incoming = Channel<NaviFrameView>(Channel.BUFFERED)
@@ -158,6 +160,7 @@ class DashEngine(
             var manoeuvreIndex = 0
             dashRequestedContent = false
             mapPaused = false
+            lastSentFrame = null
             _state.value = BikeState.Live(dashName, 0f, 0, 0)
 
             while (running) {
@@ -213,9 +216,21 @@ class DashEngine(
                     delay(15)
                     continue
                 }
+                // Like an LTPO screen: full rate while the picture changes, a keepalive trickle while
+                // it doesn't. Sources hand back the same array until the picture changes, and an idle
+                // wait is taken in short steps so a new picture still goes out within ~15 ms.
                 val fps = maxFps().coerceIn(1, 30)
-                val wait = 1000L / fps - (now() - lastSend)
-                if (wait > 0L) delay(wait)
+                val unchanged = jpeg === lastSentFrame
+                val interval = 1000L / (if (unchanged) minOf(fps, KEEPALIVE_FPS) else fps)
+                val wait = interval - (now() - lastSend)
+                if (wait > 0L) {
+                    if (unchanged) {
+                        delay(minOf(wait, IDLE_POLL_MS))
+                        continue
+                    }
+                    delay(wait)
+                }
+                lastSentFrame = jpeg
                 val sentAt = now()
                 lastSend = sentAt
                 val sentSeq = seq and 0xffff
@@ -255,6 +270,7 @@ class DashEngine(
                 if (contentType == 1 || contentType == 2) dashRequestedContent = true
                 if (contentType == 1 && mapPaused) {
                     mapPaused = false
+                    lastSentFrame = null // the dash is back on the map: repaint now, not at keepalive pace
                     _state.value = BikeState.Live(dashName, 0f, 0, 0)
                 }
             }
@@ -296,6 +312,9 @@ class DashEngine(
         const val HANDSHAKE_TIMEOUT_MS = 5000L
         const val ACK_TIMEOUT_MS = 2000L
         const val VEHICLE_SPEED = 65
+        /** Repeat rate for an unchanged picture, so the dash never thinks the phone has gone. */
+        const val KEEPALIVE_FPS = 5
+        const val IDLE_POLL_MS = 15L
     }
 }
 

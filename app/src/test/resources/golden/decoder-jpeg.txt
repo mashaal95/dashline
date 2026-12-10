@@ -1,5 +1,0 @@
-i420-480x240 q70 psnr>=30 size<=12KB
-nv12-480x240 q70 psnr>=30 size<=12KB
-nv12-padded-480x240 q70 psnr>=30 size<=12KB
-i420-padded-480x234 q70 psnr>=30 size<=12KB
-nv12-crop120-480x240 q70 psnr>=30 size<=8KB

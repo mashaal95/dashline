@@ -93,15 +93,67 @@ class DashEngineTest {
         Golden.check("engine-idle", transcriptUntilImage(dash, 6))
     }
 
-    /** v1 re-sends an unchanged picture at the full frame rate. Optimisation #1 changes this. */
+    /** A source that hands out a new picture every time, like a moving map. */
+    private class MovingSource(private val base: ByteArray) : FrameSource {
+        override fun start() = Unit
+        override fun latestFrame(): ByteArray = base.copyOf()
+        override fun stop() = Unit
+    }
+
+    /** v1 re-sent an unchanged picture at the full rate; now it drops to a 5 fps keepalive (LTPO-style). */
     @Test
-    fun v1_resendsUnchangedFramesAtFullRate() {
+    fun unchangedPicture_dropsToKeepaliveRate() {
         val dash = FakeDash()
         start(dash, FakeSource(jpegA), fps = 20)
         awaitTrue(message = "first image") { dash.images.isNotEmpty() }
         Thread.sleep(1_000)
-        val sent = dash.images.size
-        assertTrue("expected ~20 identical frames in 1 s, got $sent", sent in 14..24)
+        val first = dash.images.first().atMs
+        val inWindow = dash.images.count { it.atMs - first < 1_000 }
+        assertTrue("expected ~5 keepalive frames in 1 s, got $inWindow", inWindow in 4..6)
+        val gaps = dash.images.zipWithNext { a, b -> b.atMs - a.atMs }
+        assertTrue("keepalive gaps should be ~200 ms: $gaps", gaps.all { it >= 190 })
+    }
+
+    @Test
+    fun changingPicture_streamsAtFullRate() {
+        val dash = FakeDash()
+        start(dash, MovingSource(jpegA), fps = 20)
+        awaitTrue(message = "first image") { dash.images.isNotEmpty() }
+        Thread.sleep(1_000)
+        val first = dash.images.first().atMs
+        val inWindow = dash.images.count { it.atMs - first < 1_000 }
+        assertTrue("expected ~20 frames in 1 s, got $inWindow", inWindow in 16..21)
+    }
+
+    @Test
+    fun newPicture_duringKeepalive_goesOutPromptly() {
+        val dash = FakeDash()
+        val source = FakeSource(jpegA)
+        start(dash, source, fps = 20)
+        awaitTrue(message = "2 images") { dash.images.size >= 2 }
+        val lastIdle = dash.images.last().atMs
+        Thread.sleep(20) // well inside the 200 ms keepalive gap
+        val changedAt = System.currentTimeMillis()
+        source.frame = jpegB
+        awaitTrue(message = "picture B") { dash.images.any { it.jpeg.contentEquals(jpegB) } }
+        val sentAt = dash.images.first { it.jpeg.contentEquals(jpegB) }.atMs
+        assertTrue("new picture waited ${sentAt - changedAt} ms", sentAt - changedAt <= 60)
+        assertTrue("respects the full-rate spacing", sentAt - lastIdle >= 45)
+    }
+
+    @Test
+    fun backOnTheMap_repaintsImmediately() {
+        val dash = FakeDash()
+        start(dash, FakeSource(jpegA), fps = 20)
+        awaitTrue(message = "2 images") { dash.images.size >= 2 }
+        dash.push(ServiceType.STOP_CONTENT_REQUEST, byteArrayOf(1))
+        awaitTrue(message = "IMAGE_STOPPED") { dash.sent.any { it.service == ServiceType.IMAGE_STOPPED } }
+        Thread.sleep(300)
+        val n = dash.images.size
+        val resumedAt = System.currentTimeMillis()
+        dash.push(ServiceType.START_CONTENT_REQUEST, byteArrayOf(1))
+        awaitTrue(message = "repaint") { dash.images.size > n }
+        assertTrue("repaint took ${dash.images[n].atMs - resumedAt} ms", dash.images[n].atMs - resumedAt <= 120)
     }
 
     @Test
@@ -256,7 +308,7 @@ class DashEngineTest {
     fun liveState_reportsRateAndAckTime() {
         val dash = FakeDash()
         dash.ackDelayMs = 20
-        val e = start(dash, FakeSource(jpegA), fps = 10)
+        val e = start(dash, MovingSource(jpegA), fps = 10)
         awaitTrue(message = "measured fps", timeoutMs = 4_000) { (e.state.value as? BikeState.Live)?.fps?.let { it > 0f } == true }
         val live = e.state.value as BikeState.Live
         assertTrue("fps ${live.fps}", live.fps in 6f..12f)
