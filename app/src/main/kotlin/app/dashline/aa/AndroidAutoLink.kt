@@ -28,7 +28,7 @@ enum class AaState { OFF, NO_SERVER, CONNECTING, WAITING_FOR_VIDEO, PROJECTING }
  * Maps renders for the dash with the phone locked or in use, with no ADB or Wi-Fi. Needs Android
  * Auto's developer option "Start head unit server" (switched on again after each reboot).
  */
-class AndroidAutoLink(context: Context) {
+class AndroidAutoLink(context: Context, private val maxFps: () -> Int = { Settings.maxFps.value }) {
     private val appContext = context.applicationContext
     private val decoder = AaVideoDecoder()
     @Volatile private var running = false
@@ -56,7 +56,13 @@ class AndroidAutoLink(context: Context) {
         scope = s
         s.launch { Settings.cropRight.state.collect { decoder.cropRight = it } }
         s.launch { Settings.quality.state.collect { decoder.jpegQuality = it } }
-        s.launch { Settings.maxFps.state.collect { decoder.convertIntervalMs = 1000L / it } }
+        // Convert no faster than the dash is sent to (the setting, eased when the phone is hot).
+        s.launch {
+            while (isActive) {
+                decoder.convertIntervalMs = 1000L / maxFps().coerceAtLeast(1)
+                delay(500)
+            }
+        }
         // Scale is part of Android Auto's session setup, so a new one needs a fresh session. Wait
         // for the slider to settle so dragging it doesn't reconnect at every step.
         @OptIn(FlowPreview::class)

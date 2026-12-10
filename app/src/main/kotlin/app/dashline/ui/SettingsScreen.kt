@@ -68,6 +68,7 @@ fun SettingsScreen(frame: ByteArray?, running: Boolean, setup: SetupStatus, a: S
     val night by Settings.night.state.collectAsState()
     val autoStart by Settings.autoStart.state.collectAsState()
     val autoStop by Settings.autoStop.state.collectAsState()
+    val thermalEase by Settings.thermalEase.state.collectAsState()
 
     Column(
         Modifier
@@ -147,6 +148,12 @@ fun SettingsScreen(frame: ByteArray?, running: Boolean, setup: SetupStatus, a: S
                     Spacer(Modifier.height(18.dp))
                     TuneSlider("Picture quality", "$quality", quality, Settings.QUALITY_MIN, Settings.QUALITY_MAX, 5,
                         "Sharper text costs bigger frames over Bluetooth.", Settings.quality::set)
+                    Spacer(Modifier.height(14.dp))
+                    ToggleRow(
+                        "Ease off when the phone is hot",
+                        "Lowers the frame rate as the phone heats up (to 80%, 60%, then 50%, never below 5 fps). Picture quality stays as set.",
+                        thermalEase, Settings.thermalEase::set,
+                    )
                 }
             }
         }

@@ -50,6 +50,7 @@ class RideService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var aclReceiver: BroadcastReceiver? = null
     private var autoStopJob: Job? = null
+    private var thermal: ThermalMonitor? = null
     private var autoStarted = false
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -91,12 +92,14 @@ class RideService : Service() {
         acquireWakeLock()
         val s = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         scope = s
-        val aa = AndroidAutoLink(this)
+        val heat = ThermalMonitor(this).also { it.start() }
+        thermal = heat
+        val aa = AndroidAutoLink(this, maxFps = heat::fps)
         androidAuto = aa
         val card = TurnCardSource(idleMessage = { idleMessage(aa.state.value) })
         val source = DashFrameSource(aa, card)
         val channel = RfcommChannel { name -> engine?.dashName = name }
-        val e = DashEngine(channel, source, maxFps = { Settings.maxFps.value })
+        val e = DashEngine(channel, source, maxFps = heat::fps)
         engine = e
         Ride._running.value = true
         s.launch { e.state.collect { Ride._bike.value = it } }
@@ -123,6 +126,8 @@ class RideService : Service() {
         engine = null
         androidAuto?.stop()
         androidAuto = null
+        thermal?.stop()
+        thermal = null
         autoStopJob?.cancel()
         aclReceiver?.let { runCatching { unregisterReceiver(it) } }
         aclReceiver = null
